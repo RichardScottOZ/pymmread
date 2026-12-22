@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+micromine_samples/
+exported/
+carved_zlib/
+mm_triage_report.md
+*.egg-info/
+dist/
+build/

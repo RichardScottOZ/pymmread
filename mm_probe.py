@@ -10,7 +10,9 @@ Subcommands:
   export-dat    Parse .DAT/.STR records -> .parquet, .csv, .geoh5, .vtp, .vtr, .vtu, or .zarr
   parse-grd     Inspect 592-byte .GRD header and float64 grid stats (nodata = -1e8)
   export-grd    Export .GRD surface -> .geoh5, .zarr, .vti, .csv, or Esri .asc
-  dump-tridb    Inspect .TRIDB SQLite schema and optionally carve wireframe BLOBs to disk
+  dump-tridb    Inspect .TRIDB SQLite schema, decode wireframes, and optionally carve BLOBs
+  dump-tdb      Inspect legacy Jet 3/4 .TDB wireframe database using pymmread
+  dump-dhdb     Inspect SQLite or Jet 3/4 .DHDB drillhole database using pymmread
   strings       Extract ASCII and UTF-16LE strings
   diff          Byte-level diff of two witness files
   carve-zlib    Carve and decompress embedded zlib streams (e.g., inside carved .tridb BLOBs)
@@ -21,16 +23,16 @@ Subcommands:
 """
 
 import argparse
-import csv
 import math
 import re
 import sqlite3
 import struct
-import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 from collections import Counter
 from pathlib import Path
+
+import pymmread
 
 TARGET_EXTS = {
     ".dat", ".str", ".svy", ".tridb", ".tdb",
@@ -38,8 +40,8 @@ TARGET_EXTS = {
 }
 
 MAGIC_SIGNATURES = {
-    b"SQLite format 3\x00": "SQLite 3 database (.tridb / modern DB)",
-    b"\x00\x01\x00\x00Standard Jet DB": "MS Access Jet DB (.bdb)",
+    b"SQLite format 3\x00": "SQLite 3 database (.tridb / .dhdb)",
+    b"\x00\x01\x00\x00Standard Jet DB": "MS Access Jet 3/4 DB (.tdb / .dhdb / .bdb)",
     b"\x00\x01\x00\x00Standard ACE DB": "MS Access ACE DB (.bdb)",
     b"PK\x03\x04": "ZIP archive",
     b"\x1f\x8b\x08": "GZIP stream",
@@ -72,11 +74,17 @@ def shannon_entropy(data: bytes) -> float:
 
 def detect_micromine_magic(raw: bytes, ext: str) -> str:
     hits = [desc for sig, desc in MAGIC_SIGNATURES.items() if raw.startswith(sig)]
-    if len(raw) >= 4096 and b"<?xml" in raw[42:512]:
+    if raw.startswith(b"THIS IS MICROMINE EXTENDED DATA FILE!"):
         hits.append("Micromine Extended .DAT/.STR (4096B XML header)")
+    elif ext in (".dat", ".str", ".svy") and len(raw) >= 32 and raw[0] in (0x03, 0x83, 0x8B):
+        hits.append("dBase III/IV .DBF (likely MapInfo .DAT, not Micromine)")
     elif ext == ".grd" and len(raw) > GRD_HEADER_SIZE and (len(raw) - GRD_HEADER_SIZE) % 8 == 0:
+        nx, ny = struct.unpack_from("<dd", raw, 0)
         n_cells = (len(raw) - GRD_HEADER_SIZE) // 8
-        hits.append(f"Micromine .GRD candidate (592B hdr + {n_cells:,} float64 cells)")
+        if nx > 0 and ny > 0 and nx == int(nx) and ny == int(ny):
+            hits.append(f"Micromine .GRD (592B hdr, {int(nx)}x{int(ny)} float64; {n_cells:,} cells on disk)")
+        else:
+            hits.append(f"Micromine .GRD candidate (592B hdr + {n_cells:,} float64 cells)")
     return ", ".join(hits) if hits else f"Unknown (first 16B: {raw[:16].hex(' ')})"
 
 
@@ -151,7 +159,7 @@ def batch_triage(input_dir: Path, report_path: Path) -> None:
         size_kb = f.stat().st_size / 1024
         try:
             out, ok = triage_text(f), True
-        except Exception as e:
+        except (OSError, ValueError) as e:
             out, ok = f"ERROR: {e}", False
 
         magic = next((l.split(":", 1)[1].strip() for l in out.splitlines() if l.startswith("Magic:")), "—") if ok else "ERROR"
@@ -201,157 +209,29 @@ def diff_files(path_a: Path, path_b: Path, max_diffs: int = 40) -> None:
 # ---------------------------------------------------------------------------
 
 def parse_dat(path: Path, preview_bytes: int = 512) -> None:
-    raw = path.read_bytes()
-    print(f"=== PARSE DAT: {path.name} ({len(raw):,} bytes) ===")
-    magic_42 = raw[:42].decode("ascii", errors="replace").strip("\x00 ")
-    print(f"First 42 bytes (magic): {magic_42!r}")
-
-    xml_start = raw.find(b"<?xml", 42, 4096)
-    if xml_start != -1:
-        null_pos = raw.find(b"\x00", xml_start)
-        xml_end = null_pos if null_pos != -1 else 4096
-        header_pages = math.ceil(xml_end / 4096)
-        data_offset = header_pages * 4096
-        xml_text = raw[xml_start:xml_end].decode("utf-8", errors="replace")
-        print(f"Header Type: EXTENDED ({header_pages} page(s) = {data_offset:,} bytes)")
-        print("\n--- XML Header ---")
-        print(xml_text[:4000] + ("\n... (truncated)" if len(xml_text) > 4000 else ""))
-        print(f"\n--- Data Preview @ 0x{data_offset:X} ({preview_bytes}B) ---")
-        chunk = raw[data_offset : data_offset + preview_bytes]
-        print("".join(chr(b) if 32 <= b < 127 or b in (9, 10, 13) else "." for b in chunk))
-    else:
-        print("Header Type: STANDARD (legacy fixed-width header)")
-        print("\n--- First 512 bytes ---")
-        chunk = raw[:preview_bytes]
-        print("".join(chr(b) if 32 <= b < 127 or b in (9, 10, 13) else "." for b in chunk))
-
-
-def _parse_extended_dat_header(raw: bytes) -> tuple[list[dict], int]:
-    xml_start = raw.find(b"<?xml", 42, 4096)
-    null_pos = raw.find(b"\x00", xml_start)
-    xml_end = null_pos if null_pos != -1 else 4096
-    data_offset = math.ceil(xml_end / 4096) * 4096
-
-    xml_text = raw[xml_start:xml_end].decode("utf-8", errors="replace").strip()
-    root = ET.fromstring(xml_text)
-
-    fields = []
-    for elem in root.iter():
-        if elem.tag.split("}")[-1].lower() != "field":
-            continue
-        attrib = {k.lower(): v for k, v in elem.attrib.items()}
-        for child in elem:
-            ctag = child.tag.split("}")[-1].lower()
-            if child.text and ctag not in attrib:
-                attrib[ctag] = child.text.strip()
-
-        name = attrib.get("name") or attrib.get("id")
-        ftype = (attrib.get("type") or "C").upper()
-        width_str = attrib.get("width") or attrib.get("size") or attrib.get("length")
-        decimals = int(attrib.get("decimals", "0") or 0)
-        if not name:
-            continue
-        width = BINARY_FIELD_MAP[ftype][1] if ftype in BINARY_FIELD_MAP else (int(width_str) if width_str else 10)
-        fields.append({"name": name, "type": ftype, "width": width, "decimals": decimals})
-
-    return fields, data_offset
-
-
-def _parse_standard_dat_header(raw: bytes) -> tuple[list[dict], int]:
-    fields = []
-    pos, lines_read = 0, 0
-    field_re = re.compile(r"^([A-Za-z0-9_\-\.\$]+)\s+([CNRFSLB])\s+(\d+)(?:\s+(\d+))?\s*$", re.IGNORECASE)
-
-    while pos < len(raw) and lines_read < 500:
-        nl = raw.find(b"\n", pos)
-        if nl == -1:
-            break
-        line_bytes = raw[pos : nl + 1]
-        line_str = line_bytes.decode("ascii", errors="replace").strip()
-        pos = nl + 1
-        lines_read += 1
-
-        m = field_re.match(line_str)
-        if m:
-            name, ftype, width, dec = m.group(1), m.group(2).upper(), int(m.group(3)), int(m.group(4) or 0)
-            if ftype in BINARY_FIELD_MAP:
-                width = BINARY_FIELD_MAP[ftype][1]
-            fields.append({"name": name, "type": ftype, "width": width, "decimals": dec})
-        elif fields:
-            if line_str == "" or line_str.startswith("\x1a"):
-                break
-            pos -= len(line_bytes)
-            break
-
-    return fields, pos
-
-
-def _decode_record_typed(rec: bytes, fields: list[dict]) -> list:
-    row = []
-    cursor = 0
-    for f in fields:
-        w, ftype = f["width"], f["type"]
-        chunk = rec[cursor : cursor + w]
-        cursor += w
-        if len(chunk) < w:
-            row.append(None)
-            continue
-
-        if ftype in BINARY_FIELD_MAP:
-            val = struct.unpack(BINARY_FIELD_MAP[ftype][0], chunk)[0]
-            if isinstance(val, float) and (not math.isfinite(val) or abs(val) >= 1e30):
-                row.append(math.nan)
-            else:
-                row.append(val)
-        elif ftype in ("N", "NUM", "NUMERIC"):
-            s = chunk.decode("ascii", errors="replace").strip(" \x00")
-            try:
-                row.append(float(s) if s else math.nan)
-            except ValueError:
-                row.append(math.nan)
-        else:
-            row.append(chunk.decode("utf-8", errors="replace").strip(" \x00"))
-    return row
+    tbl = pymmread.read_dat(path, limit=5)
+    print(f"=== PARSE DAT: {path.name} ({path.stat().st_size:,} bytes) ===")
+    print(
+        f"Format: {tbl.format_kind.upper()} | Description: {tbl.description!r} | "
+        f"Codepage: {tbl.codepage} | Fields: {len(tbl.fields)} | "
+        f"Record: {tbl.record_width}B (stride {tbl.record_stride}B) | "
+        f"Unparsed tail: {tbl.trailing_bytes}B"
+    )
+    print("\n--- Fields ---")
+    for i, f in enumerate(tbl.fields, 1):
+        print(f"  {i:3d}. {f.name:28s} type={f.ftype} width={f.width:3d} dec={f.decimals}")
+    print(f"\n--- First {len(tbl.rows)} Row(s) ---")
+    for r in tbl.rows:
+        print(" ", r)
 
 
 def load_dat_dataframe(path: Path, limit: int | None = None, record_sep: str = "auto"):
-    import pandas as pd
-
-    raw = path.read_bytes()
-    is_extended = len(raw) >= 4096 and b"<?xml" in raw[42:4096]
-    fields, data_offset = _parse_extended_dat_header(raw) if is_extended else _parse_standard_dat_header(raw)
-    hdr_kind = "Extended (4096B XML)" if is_extended else "Standard (legacy text)"
-
-    if not fields:
-        raise ValueError(f"Could not parse field definitions from {path.name} ({hdr_kind}). Run `parse-dat` first.")
-
-    rec_width = sum(f["width"] for f in fields)
-    sep_len = 0
-    if record_sep == "auto":
-        probe = data_offset + rec_width
-        if raw[probe : probe + 2] == b"\r\n":
-            sep_len = 2
-        elif raw[probe : probe + 1] == b"\n":
-            sep_len = 1
-    elif record_sep == "crlf":
-        sep_len = 2
-    elif record_sep == "lf":
-        sep_len = 1
-
-    stride = rec_width + sep_len
-    print(f"=== LOAD DAT: {path.name} | {hdr_kind} | {len(fields)} fields | stride={stride}B ===")
-
-    rows = []
-    pos = data_offset
-    while pos + rec_width <= len(raw):
-        if raw[pos : pos + 1] == b"\x1a":
-            break
-        rows.append(_decode_record_typed(raw[pos : pos + rec_width], fields))
-        pos += stride
-        if limit is not None and len(rows) >= limit:
-            break
-
-    df = pd.DataFrame(rows, columns=[f["name"] for f in fields])
+    tbl = pymmread.read_dat(path, limit=limit)
+    df = tbl.to_dataframe()
+    print(
+        f"=== LOAD DAT: {path.name} | {tbl.format_kind} | {len(tbl.fields)} fields | "
+        f"stride={tbl.record_stride}B | tail={tbl.trailing_bytes}B ==="
+    )
     print(f"  Loaded {len(df):,} row(s) x {len(df.columns)} column(s)")
     return df
 
@@ -402,51 +282,19 @@ def export_dat(
 # 3. Micromine .GRD Parser & geo_export Integration
 # ---------------------------------------------------------------------------
 
-def _infer_grd_dims(hdr: bytes, n_cells: int) -> tuple[int | None, int | None]:
-    for off in range(0, GRD_HEADER_SIZE - 7, 4):
-        a, b = struct.unpack_from("<ii", hdr, off)
-        if a > 1 and b > 1 and a * b == n_cells:
-            return a, b
-    return None, None
-
-
 def parse_grd(path: Path) -> None:
-    raw = path.read_bytes()
-    if len(raw) <= GRD_HEADER_SIZE:
-        raise ValueError(f"File too small for a Micromine .GRD ({len(raw)} <= 592 bytes).")
+    g = pymmread.read_grd(path)
+    import numpy as np
 
-    hdr, body = raw[:GRD_HEADER_SIZE], raw[GRD_HEADER_SIZE:]
-    n_cells = len(body) // 8
-    print(f"=== PARSE GRD: {path.name} ({len(raw):,} bytes) ===")
-    print(f"Header: {GRD_HEADER_SIZE}B | Body: {len(body):,}B -> {n_cells:,} float64 cells (rem: {len(body) % 8}B)")
-
-    inf_cols, inf_rows = _infer_grd_dims(hdr, n_cells)
-    if inf_cols and inf_rows:
-        print(f"Inferred dims: {inf_cols} cols x {inf_rows} rows")
-
-    print("\nHeader candidate int32 values (1 < v < 100,000):")
-    for off in range(0, GRD_HEADER_SIZE - 3, 4):
-        v = struct.unpack_from("<i", hdr, off)[0]
-        if 1 < v < 100000:
-            print(f"  +0x{off:03X} ({off:3d}): int32 = {v}")
-
-    print("\nHeader candidate float64 values (finite, non-zero):")
-    shown = 0
-    for off in range(0, GRD_HEADER_SIZE - 7, 8):
-        v = struct.unpack_from("<d", hdr, off)[0]
-        if math.isfinite(v) and 1e-6 < abs(v) < 1e12:
-            print(f"  +0x{off:03X} ({off:3d}): float64 = {v:.6f}")
-            shown += 1
-            if shown >= 20:
-                print("  ... (truncated)")
-                break
-
-    vals = struct.unpack_from(f"<{n_cells}d", body, 0)
-    valid = [v for v in vals if math.isfinite(v) and v != GRD_NODATA]
-    nodata_cnt = sum(1 for v in vals if v == GRD_NODATA)
-    print(f"\nGrid Body Stats: valid={len(valid):,}, nodata(-1e8)={nodata_cnt:,}")
-    if valid:
-        print(f"  Z range: [{min(valid):.4f}, {max(valid):.4f}]")
+    valid = g.data[np.isfinite(g.data)]
+    nodata_cnt = int(np.isnan(g.data).sum())
+    print(f"=== PARSE GRD: {path.name} ({path.stat().st_size:,} bytes) ===")
+    print(f"Dims: {g.nx} cols x {g.ny} rows | dx={g.dx}, dy={g.dy}")
+    print(f"Bounds: X[{g.xmin}, {g.xmax}] Y[{g.ymin}, {g.ymax}] Z_hdr[{g.zmin}, {g.zmax}]")
+    print(f"Stale overwrite tail: {g.stale_tail_cells:,} cell(s) ignored")
+    print(f"Grid Body Stats: valid={len(valid):,}, nodata={nodata_cnt:,}")
+    if len(valid):
+        print(f"  Z data range: [{float(valid.min()):.6f}, {float(valid.max()):.6f}]")
 
 
 def export_grd(
@@ -454,52 +302,47 @@ def export_grd(
     out_path: Path,
     ncols: int | None = None,
     nrows: int | None = None,
-    x0: float = 0.0,
-    y0: float = 0.0,
-    dx: float = 1.0,
+    x0: float | None = None,
+    y0: float | None = None,
+    dx: float | None = None,
     dy: float | None = None,
     bottom_up: bool = False,
     crs: str | None = None,
 ) -> None:
-    raw = path.read_bytes()
-    if len(raw) <= GRD_HEADER_SIZE:
-        raise ValueError(f"File too small for a Micromine .GRD ({len(raw)} <= 592 bytes).")
+    import numpy as np
 
-    hdr, body = raw[:GRD_HEADER_SIZE], raw[GRD_HEADER_SIZE:]
-    n_cells = len(body) // 8
-    cell_dy = dy if dy is not None else dx
-
-    if ncols is None or nrows is None:
-        inf_cols, inf_rows = _infer_grd_dims(hdr, n_cells)
-        ncols = ncols or inf_cols
-        nrows = nrows or inf_rows
-    if not ncols or not nrows or (ncols * nrows != n_cells):
-        raise ValueError(f"Cannot match dims to {n_cells:,} cells. Run `parse-grd` and pass --ncols/--nrows.")
+    g = pymmread.read_grd(path)
+    nx = ncols or g.nx
+    ny = nrows or g.ny
+    gx0 = g.xmin if x0 is None else x0
+    gy0 = g.ymin if y0 is None else y0
+    gdx = g.dx if dx is None else dx
+    gdy = g.dy if dy is None else dy
+    arr = g.data if not bottom_up else np.flipud(g.data)
 
     ext = out_path.suffix.lower()
     if ext == ".asc":
-        vals = struct.unpack_from(f"<{n_cells}d", body, 0)
         nodata_out = -9999.0
-        row_indices = range(nrows - 1, -1, -1) if bottom_up else range(nrows)
         with out_path.open("w", encoding="utf-8") as f:
-            f.write(f"ncols         {ncols}\nnrows         {nrows}\nxllcorner     {x0}\nyllcorner     {y0}\ncellsize      {dx}\nNODATA_value  {nodata_out:g}\n")
-            for r in row_indices:
-                row_slice = vals[r * ncols : (r + 1) * ncols]
-                f.write(" ".join(f"{nodata_out:g}" if (not math.isfinite(z) or z == GRD_NODATA) else f"{z:.6g}" for z in row_slice) + "\n")
-        print(f"Exported Esri ASCII Grid ({ncols}x{nrows}) -> {out_path}")
+            f.write(
+                f"ncols         {nx}\nnrows         {ny}\nxllcorner     {gx0}\n"
+                f"yllcorner     {gy0}\ncellsize      {gdx}\nNODATA_value  {nodata_out:g}\n"
+            )
+            for r in range(ny - 1, -1, -1):
+                f.write(
+                    " ".join(
+                        f"{nodata_out:g}" if not math.isfinite(float(z)) else f"{float(z):.6g}"
+                        for z in arr[r]
+                    )
+                    + "\n"
+                )
+        print(f"Exported Esri ASCII Grid ({nx}x{ny}) -> {out_path}")
         return
 
-    import numpy as np
     from geo_export import export_grid
 
-    arr = np.frombuffer(body, dtype="<f8", count=n_cells).reshape(nrows, ncols).copy()
-    arr[arr == GRD_NODATA] = np.nan
-    if not bottom_up:
-        # Micromine .GRD is stored top-to-bottom; flip so row 0 corresponds to y0 (south)
-        arr = np.flipud(arr)
-
-    export_grid(arr, x0, y0, dx, cell_dy, out_path, name=path.stem, crs=crs)
-    print(f"Exported .GRD ({ncols}x{nrows}) -> {out_path}")
+    export_grid(arr, gx0, gy0, gdx, gdy, out_path, name=path.stem, crs=crs)
+    print(f"Exported .GRD ({nx}x{ny}) -> {out_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -508,14 +351,23 @@ def export_grd(
 
 def dump_tridb(path: Path, out_blobs: Path | None = None) -> None:
     print(f"=== DUMP TRIDB: {path.name} ===")
-    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
-    try:
-        cur = conn.cursor()
-        tables = cur.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name").fetchall()
-        for name, ddl in tables:
-            cnt = cur.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
-            print(f"\n[TABLE] {name} ({cnt:,} rows)\n  {ddl}")
-            if out_blobs is not None and cnt > 0:
+    db = pymmread.read_tridb(path)
+    print(f"Container: {db.container} | Wireframes decoded: {len(db.wireframes)} | Tables: {db.schema_tables}")
+    for wf in db.wireframes[:20]:
+        area_note = ""
+        if wf.stored_surface_area and wf.stored_surface_area > 0:
+            rel = abs(wf.surface_area() - wf.stored_surface_area) / wf.stored_surface_area
+            area_note = f" area_rel_err={rel:.2e}"
+        print(f"  [{wf.id}] {wf.name!r}: {wf.n_vertices:,} verts, {wf.n_triangles:,} tris ({wf.format_version}){area_note}")
+    if len(db.wireframes) > 20:
+        print(f"  ... ({len(db.wireframes) - 20} more wireframes)")
+
+    if out_blobs is not None:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            cur = conn.cursor()
+            tables = cur.execute("SELECT name, sql FROM sqlite_master WHERE type='table' AND sql IS NOT NULL ORDER BY name").fetchall()
+            for name, _ in tables:
                 cols = [r[1] for r in cur.execute(f'PRAGMA table_info("{name}")').fetchall()]
                 carved = 0
                 for row in cur.execute(f'SELECT rowid, * FROM "{name}"').fetchall():
@@ -526,9 +378,30 @@ def dump_tridb(path: Path, out_blobs: Path | None = None) -> None:
                             (out_blobs / f"{name}_row{rowid}_{col_name}.bin").write_bytes(val)
                             carved += 1
                 if carved:
-                    print(f"  -> Carved {carved} BLOB(s) into {out_blobs}/")
-    finally:
-        conn.close()
+                    print(f"  -> Carved {carved} BLOB(s) from {name} into {out_blobs}/")
+        finally:
+            conn.close()
+
+
+def dump_tdb(path: Path) -> None:
+    print(f"=== DUMP TDB: {path.name} ===")
+    db = pymmread.read_tdb(path)
+    print(f"Container: {db.container} | Wireframes: {len(db.wireframes)}")
+    for wf in db.wireframes:
+        print(
+            f"  [{wf.id}] {wf.name!r}: {wf.n_vertices:,} verts, {wf.n_triangles:,} tris, "
+            f"pt_attrs={len(wf.point_attributes)}, tri_attrs={len(wf.triangle_attributes)}"
+        )
+
+
+def dump_dhdb(path: Path) -> None:
+    print(f"=== DUMP DHDB: {path.name} ===")
+    db = pymmread.read_dhdb(path)
+    print(f"Container: {db.container} | Holes: {len(db.holes)} | Traces: {len(db.traces)}")
+    for h in db.holes[:10]:
+        print(f"  {h}")
+    if len(db.holes) > 10:
+        print(f"  ... ({len(db.holes) - 10} more holes)")
 
 
 def carve_zlib(path: Path, out_dir: Path, min_size: int = 32) -> None:
@@ -739,9 +612,9 @@ def main() -> None:
     p_eg.add_argument("out", type=Path)
     p_eg.add_argument("--ncols", type=int, default=None)
     p_eg.add_argument("--nrows", type=int, default=None)
-    p_eg.add_argument("--x0", type=float, default=0.0)
-    p_eg.add_argument("--y0", type=float, default=0.0)
-    p_eg.add_argument("--dx", type=float, default=1.0)
+    p_eg.add_argument("--x0", type=float, default=None)
+    p_eg.add_argument("--y0", type=float, default=None)
+    p_eg.add_argument("--dx", type=float, default=None)
     p_eg.add_argument("--dy", type=float, default=None)
     p_eg.add_argument("--bottom-up", action="store_true")
     p_eg.add_argument("--crs", type=str, default=None)
@@ -749,6 +622,9 @@ def main() -> None:
     p_tri = sub.add_parser("dump-tridb")
     p_tri.add_argument("file", type=Path)
     p_tri.add_argument("--out-blobs", type=Path, default=None)
+
+    sub.add_parser("dump-tdb").add_argument("file", type=Path)
+    sub.add_parser("dump-dhdb").add_argument("file", type=Path)
 
     p_str = sub.add_parser("strings")
     p_str.add_argument("file", type=Path)
@@ -809,6 +685,8 @@ def main() -> None:
     elif a.cmd == "export-grd":
         export_grd(a.file, a.out, a.ncols, a.nrows, a.x0, a.y0, a.dx, a.dy, a.bottom_up, a.crs)
     elif a.cmd == "dump-tridb": dump_tridb(a.file, a.out_blobs)
+    elif a.cmd == "dump-tdb": dump_tdb(a.file)
+    elif a.cmd == "dump-dhdb": dump_dhdb(a.file)
     elif a.cmd == "strings": dump_strings(a.file, a.min)
     elif a.cmd == "diff": diff_files(a.file_a, a.file_b)
     elif a.cmd == "carve-zlib": carve_zlib(a.file, a.out, a.min_size)

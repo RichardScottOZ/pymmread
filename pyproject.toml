@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pymmread"
+version = "0.2.0"
+description = "Clean-room Python reader, triage toolkit, and open-format converter (PyVista, VTK, GeoH5, Zarr, Parquet) for Micromine binary formats"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+pandas = ["pandas>=2.0"]
+parquet = ["pandas>=2.0", "pyarrow>=14"]
+pyvista = ["pyvista>=0.43"]
+geoh5 = ["geoh5py>=0.9"]
+xarray = ["xarray>=2024.1", "zarr>=2.16"]
+plots = ["matplotlib>=3.8"]
+fetch = ["truststore>=0.9"]
+all = [
+    "pandas>=2.0",
+    "pyarrow>=14",
+    "pyvista>=0.43",
+    "geoh5py>=0.9",
+    "xarray>=2024.1",
+    "zarr>=2.16",
+    "matplotlib>=3.8",
+    "truststore>=0.9",
+]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+mm-probe = "mm_probe:main"
+mm-convert = "mm_convert:main"
+mm-unseen = "pymmread.unseen:main"
+
+[project.urls]
+Homepage = "https://github.com/RichardScottOZ/pymmread"
+Repository = "https://github.com/RichardScottOZ/pymmread"
+Issues = "https://github.com/RichardScottOZ/pymmread/issues"
+
+[tool.setuptools]
+py-modules = ["mm_probe", "mm_convert", "geo_export", "fetch_micromine_samples"]
+packages = ["pymmread"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
