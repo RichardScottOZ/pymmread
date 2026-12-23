@@ -123,3 +123,14 @@ python -m pymmread.unseen path/to/file.tridb
 ## 5. License & Acknowledgments
 
 Released under the [MIT License](LICENSE). Clean-room Jet 3 / Jet 4 page parsing is informed by the MIT-licensed [Microsoft-Access-Reverse-Engineering](https://github.com/RichardScottOZ/Microsoft-Access-Reverse-Engineering) project.
+
+---
+
+## Related Open-Source Geological Format Readers
+
+- [`pylfread`](https://github.com/RichardScottOZ/pylfread) — Clean-room reader for Leapfrog Geo / Viewer formats
+- [`pysrread`](https://github.com/RichardScottOZ/pysrread) — Clean-room reader for GEOVIA Surpac formats (`.str`, `.dtm`, `.mdl` v3.0 & v4.0)
+- [`gmchicot/ryan-tools`](https://github.com/gmchicot/ryan-tools) — Surpac binary `.dtm` / `.str` format notes & tooling
+- [`matthew-nimmo/mining-ds-toolkit`](https://github.com/matthew-nimmo/mining-ds-toolkit) — Datamine binary `.dm` converter ([Python conversion fork](https://github.com/RichardScottOZ/mining-ds-toolkit))
+- [`ObjectivitySRC/PVGPlugins`](https://github.com/ObjectivitySRC/PVGPlugins) — Legacy C++ Datamine `.dm` reader (`DataMineReader`)
+- [`jcapriot/pygdb`](https://github.com/jcapriot/pygdb) — Clean-room Geosoft `.gdb` / `.grd` reader in Rust & Python ([HTTP-206 remote-scan fork](https://github.com/RichardScottOZ/pygdb))
